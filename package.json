@@ -1,0 +1,33 @@
+{
+  "name": "com.osxu.water-core",
+  "version": "0.1.0",
+  "displayName": "Water Core",
+  "description": "GPU position-based fluid simulation, density volume projection, buoyancy and wave utilities for Unity.",
+  "unity": "6000.0",
+  "documentationUrl": "https://github.com/osxu/unity-water-core#readme",
+  "changelogUrl": "https://github.com/osxu/unity-water-core/blob/main/CHANGELOG.md",
+  "licensesUrl": "https://github.com/osxu/unity-water-core/blob/main/LICENSE",
+  "license": "MIT",
+  "keywords": [
+    "water",
+    "fluid",
+    "simulation",
+    "compute-shader",
+    "pbf",
+    "buoyancy"
+  ],
+  "author": {
+    "name": "Ollie",
+    "url": "https://github.com/osxu"
+  },
+  "dependencies": {
+    "com.unity.test-framework": "1.4.6"
+  },
+  "samples": [
+    {
+      "displayName": "HDRP Volume Surface",
+      "description": "Optional HDRP volume raymarch shader and sample pool component for the Water Core simulation.",
+      "path": "Samples~/HDRPVolumeSurface"
+    }
+  ]
+}

@@ -1,0 +1,772 @@
+// WaterCoreFlow.compute
+// GPU position-based fluid solver and world-space liquid field projection.
+// Positions, bounds and obstacle coordinates are in metres.
+#pragma kernel ResetHash
+#pragma kernel Bin
+#pragma kernel Pressure
+#pragma kernel Forces
+#pragma kernel Move
+#pragma kernel ClearVolume
+#pragma kernel DepositVolumeOnly
+#pragma kernel SmoothVolume
+#pragma kernel ClearFilm
+#pragma kernel SmoothFilm
+#pragma kernel Clear
+#pragma kernel Deposit
+#pragma kernel SmoothX
+#pragma kernel SmoothY
+
+struct Drop
+{
+    float3 pos;
+    float3 vel;
+};
+
+// ---------------------------------------------------------------------------
+// Particle solver resources
+// ---------------------------------------------------------------------------
+RWStructuredBuffer<Drop> particles;
+RWStructuredBuffer<int> heads, links;
+RWStructuredBuffer<float> pressure;
+RWStructuredBuffer<float4> acceleration;
+RWStructuredBuffer<uint> spilled, spillCount;
+RWStructuredBuffer<float3> mergeRipples;
+RWStructuredBuffer<float> foam;
+StructuredBuffer<float> depositFoam;
+
+uint activeParticles;
+int body, returning, spillLimit;
+
+// Solver constants. The kernel normalization and rest density are tuned for
+// the 37 mm seed spacing used by WaterSimulation.Reset.
+static const float H = .082;
+static const float SurfaceTension = .34;
+static const float MassKernel = .144;
+
+// ---------------------------------------------------------------------------
+// Shared parameters
+// ---------------------------------------------------------------------------
+float dt;
+float gravity;
+float guidance;
+float recallStrength;
+float4 guide, drive, steering, massResponse;
+float3 boundsMin, boundsMax;
+float4 posts[4]; // xy = cylinder centre, z = radius, w = unused
+
+float4 volumeOrigin, volumeGrid; // origin.xyz + inverse cell size; grid dimensions
+float4 filmGrid;                 // width, height, cells per metre, inner wall |x|
+float filmZMin;
+float filmDeltaTime;
+
+uint bucket(int3 c)
+{
+    uint3 v = asuint(c);
+    return ((v.x * 73856093u) ^ (v.y * 19349663u) ^ (v.z * 83492791u)) & 262143u;
+}
+
+[numthreads(128, 1, 1)]
+void ResetHash(uint i : SV_DispatchThreadID)
+{
+    heads[i] = -1;
+}
+
+[numthreads(128, 1, 1)]
+void Bin(uint i : SV_DispatchThreadID)
+{
+    if (i >= activeParticles) return;
+    int prev;
+    InterlockedExchange(heads[bucket(int3(floor(particles[i].pos / H)))], (int)i, prev);
+    links[i] = prev;
+}
+
+// Separate dispatches keep all neighbour reads on the same time slice.
+void neighbourhood(uint i, bool solve)
+{
+    Drop a = particles[i];
+    int3 base = int3(floor(a.pos / H));
+    float rho = 0;
+    float3 force = 0;
+    float bodyContact = 0;
+    bool checkMerge = solve && returning && spilled[i] != 0;
+    for (int z = -1; z <= 1; z++)
+    for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++)
+    {
+        int3 c = base + int3(x, y, z);
+        [loop] for (int j = heads[bucket(c)]; j >= 0; j = links[j])
+        {
+            Drop b = particles[j];
+            float3 d = (a.pos - b.pos) / H;
+            float rr = dot(d, d);
+            if (rr >= 1 || any(int3(floor(b.pos / H)) != c)) continue;
+            float w = 1 - rr;
+            if (!solve)
+            {
+                rho += MassKernel * w * w * w;
+            }
+            else
+            {
+                float pair = (pressure[i] + pressure[j]) * .5;
+                force += d * (6 * MassKernel / H) * w * w * pair;
+                force += (b.vel - a.vel) * (18 * MassKernel * w * w * w);
+                if (checkMerge && j < body && spilled[j] == 0)
+                    bodyContact += MassKernel * w * w * w;
+            }
+        }
+    }
+    if (solve)
+        acceleration[i] = float4(force, bodyContact);
+    else
+        pressure[i] = clamp((rho - 1) * 18, -SurfaceTension, 32);
+}
+
+[numthreads(128, 1, 1)]
+void Pressure(uint i : SV_DispatchThreadID)
+{
+    if (i < activeParticles) neighbourhood(i, false);
+}
+
+[numthreads(128, 1, 1)]
+void Forces(uint i : SV_DispatchThreadID)
+{
+    if (i < activeParticles) neighbourhood(i, true);
+}
+
+[numthreads(128, 1, 1)]
+void Move(uint i : SV_DispatchThreadID)
+{
+    if (i >= activeParticles) return;
+
+    Drop p = particles[i];
+    float3 ripple = mergeRipples[i];
+    if (ripple.z > 0)
+    {
+        ripple.z = max(0, ripple.z - dt);
+        mergeRipples[i] = ripple;
+    }
+
+    float4 interactions = acceleration[i];
+    float3 force = interactions.xyz;
+    float2 x = p.pos.xz;
+    float2 v = p.vel.xz;
+    float vy = p.vel.y + (force.y - gravity) * dt;
+    float lift = 0;
+    float2 impactNormal = 0;
+
+    float floorY = boundsMin.y;
+    float heightAboveFloor = p.pos.y - floorY;
+    float2 delta = guide.xy - x;
+    bool detached = spilled[i] != 0;
+    bool live = i < (uint)body && !detached;
+    float outlying = 0;
+    float floorRecall = 0;
+    float contact = lerp(.22, 1, 1 - smoothstep(.18, .62, heightAboveFloor));
+
+    if (live)
+    {
+        if (guidance > .5)
+        {
+            // Apply the same acceleration through the column. Only free spray
+            // loses steering authority. The surface leads the floor slightly.
+            float coupled = 1 - smoothstep(.42, .95, heightAboveFloor);
+            float response = massResponse.x * (1 + .16 * clamp((heightAboveFloor - .15) * 3, -1, 1));
+            float blend = 1 - exp(-response * dt * lerp(.12, 1, coupled));
+            float freeFlight = smoothstep(.30, .72, heightAboveFloor) * saturate(-pressure[i] / SurfaceTension);
+            blend *= 1 - freeFlight;
+            float2 target = drive.xy * lerp(.9, 1, coupled) + steering.xy * saturate(1 - heightAboveFloor * .3);
+            v = lerp(v, target, blend);
+            float radius = length(delta);
+            float reach = smoothstep(1.05, 2.15, radius / massResponse.y);
+            outlying = reach;
+            float bed = 1 - smoothstep(.055, .24, heightAboveFloor);
+            v *= exp(-dt * bed * .35);
+            // After landing, sparse outlying water should feed back into the body.
+            // On the way up, the height-based term still lets spray peel away.
+            float grounded = 1 - smoothstep(.04, .18, heightAboveFloor);
+            float recovery = lerp(.26, .44, drive.z) * grounded * reach;
+            float thickness = max(min(1, heightAboveFloor * .8 / max(radius, .01)), recovery);
+            float2 recoveryDirection = delta / max(radius, .01);
+            [unroll] for (int obstacle = 0; obstacle < 4; obstacle++)
+            {
+                float2 toPost = posts[obstacle].xy - x;
+                float along = dot(toPost, recoveryDirection);
+                float clearance = abs(dot(toPost, float2(-recoveryDirection.y, recoveryDirection.x)));
+                float postRadius = posts[obstacle].z;
+                if (along > 0 && along < radius && clearance < postRadius + .16)
+                {
+                    float2 outward = -toPost / max(length(toPost), .01);
+                    float2 tangent = float2(-outward.y, outward.x);
+                    tangent *= dot(tangent, recoveryDirection) < 0 ? -1 : 1;
+                    float detour = grounded * (1 - smoothstep(postRadius - .03, postRadius + .16, clearance));
+                    recoveryDirection = lerp(recoveryDirection, normalize(tangent + .24 * outward), detour);
+                    break;
+                }
+            }
+            float2 restoring = (1 - freeFlight * reach) * recoveryDirection * min(radius, 3.5)
+                * lerp(.6, 12, reach) * thickness;
+            v += dt * (contact * restoring + force.xz);
+        }
+        else
+        {
+            // Passive pool: pressure, viscosity and bed friction only.
+            float bed = 1 - smoothstep(.055, .24, heightAboveFloor);
+            v *= exp(-dt * bed * .35);
+            v += dt * force.xz;
+        }
+    }
+    else
+    {
+        // Spent spray falls under gravity. Recall only pulls the water along
+        // the floor once it has landed.
+        floorRecall = recallStrength * (1 - smoothstep(.04, .16, heightAboveFloor));
+        float distance = length(delta);
+        float2 direction = delta / max(.01, distance);
+        if (floorRecall > 0)
+        {
+            [unroll] for (int obstacle = 0; obstacle < 4; obstacle++)
+            {
+                float2 toPost = posts[obstacle].xy - x;
+                float along = dot(toPost, direction);
+                float clearance = abs(dot(toPost, float2(-direction.y, direction.x)));
+                if (along > 0 && along < distance && clearance < posts[obstacle].z + .16)
+                {
+                    float2 outward = -toPost / max(length(toPost), .01);
+                    float2 tangent = float2(-outward.y, outward.x);
+                    direction = normalize(.28 * outward + (dot(tangent, direction) < 0 ? -tangent : tangent));
+                    break;
+                }
+            }
+        }
+        v += dt * force.xz;
+        v *= exp(-dt * (2 * contact + 4 * contact * (detached && !returning)));
+        // Steer the returning film at a bounded speed and brake at the pool edge.
+        float travelSpeed = lerp(1.35, 4.1, smoothstep(1.65, 3.5, distance));
+        float2 target = direction * travelSpeed + drive.xy * .45;
+        v = lerp(v, target, 1 - exp(-dt * 8 * floorRecall));
+        // A nearly stationary return can stall just beyond the merge radius
+        // as it meets pressure from the pool. Let it rejoin gently at the edge.
+        float2 relativeFlow = v - drive.xy;
+        bool stalledAtEdge = distance < 2.12 && dot(relativeFlow, relativeFlow) < .75 * .75;
+        bool reachesPool = interactions.w > .10 || (heightAboveFloor < .18 && (distance < 1.9 || stalledAtEdge));
+        if (detached && recallStrength > .35 && reachesPool)
+        {
+            // Join at the edge with the pool's motion instead of driving into its core.
+            v = lerp(v, drive.xy, .58);
+            vy = min(vy, .24);
+            if (i % 9 == 0) mergeRipples[i] = float3(x, .48);
+            spilled[i] = 0;
+            InterlockedAdd(spillCount[0], 0xffffffffu);
+        }
+    }
+
+    v *= min(1, 23 / max(.01, length(v)));
+    x += v * dt;
+
+    float exposed = saturate(-pressure[i] / SurfaceTension);
+    float splashStrength = live ? massResponse.z : 1;
+    // Keep tangential momentum. A compressed sheet hugs the obstacle,
+    // while the exposed lip rolls back into the pool.
+    float rebound = lerp(.055, .26, exposed) * lerp(.7, 1, smoothstep(.03, .28, heightAboveFloor));
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        float2 d = x - posts[k].xy;
+        float dist = max(.0001, length(d));
+        if (dist < posts[k].z)
+        {
+            float2 n = d / dist;
+            x = posts[k].xy + n * posts[k].z;
+            float impact = max(0, -dot(n, v));
+            if (impact > lift) impactNormal = n;
+            lift = max(lift, impact);
+            v += n * impact * (1 + rebound);
+        }
+    }
+
+    float2 lower = boundsMin.xz;
+    float2 upper = boundsMax.xz;
+    float2 bounded = clamp(x, lower, upper);
+    // A closing bound may correct a position already travelling out of
+    // contact. Only reflect the component pointing into the surface.
+    if (x.x != bounded.x)
+    {
+        float n = sign(bounded.x - x.x);
+        float hit = max(0, -v.x * n);
+        if (hit > lift) impactNormal = float2(n, 0);
+        lift = max(lift, hit);
+        v.x += n * hit * (1 + rebound);
+    }
+    if (x.y != bounded.y)
+    {
+        float n = sign(bounded.y - x.y);
+        float hit = max(0, -v.y * n);
+        if (hit > lift) impactNormal = float2(0, n);
+        lift = max(lift, hit);
+        v.y += n * hit * (1 + rebound);
+    }
+
+    float outgoing = lift * rebound;
+    // Only hard contact can shed a little body water. Keep its existing
+    // position and impact momentum so every lost drop comes from the splash.
+    if (live && !returning && lift > 2.7 && frac((i + 1) * .569840296) < .28)
+    {
+        if (spillCount[0] < (uint)spillLimit)
+        {
+            uint previous;
+            InterlockedAdd(spillCount[0], 1, previous);
+            if (previous < (uint)spillLimit)
+            {
+                spilled[i] = 1;
+                // Clear the base of the obstacle before settling into a shallow spill.
+                float release = min(1.55, lift * .22);
+                outgoing += release;
+                v += impactNormal * release;
+            }
+            else
+            {
+                InterlockedAdd(spillCount[0], 0xffffffffu);
+            }
+        }
+    }
+
+    // Redirect only the remaining normal energy. The fast surface layer
+    // overtakes the denser base. A rising sheet cannot be pumped every tick.
+    float available = sqrt(max(0, lift * lift - outgoing * outgoing));
+    float kick = available * smoothstep(1.1, 4.2, lift) * lerp(.52, .79, exposed) * splashStrength;
+    kick *= (1 - smoothstep(.24, .68, heightAboveFloor)) * (1 - floorRecall);
+    if (floorRecall > 0) vy = lerp(vy, min(vy, .24), floorRecall);
+    if (vy > 0) vy *= exp(-dt * .65);
+    if (kick > 0) vy = max(vy, min(kick, 5.6));
+    vy = clamp(vy, -12, 6.8);
+
+    // Dissipate small residual pressure oscillations near the floor. A
+    // falling sheet retains gravity and runoff until it reaches the pool.
+    float damping = drive.z * (1 - smoothstep(.28, .58, heightAboveFloor));
+    v *= exp(-dt * damping * lerp(9, 4, outlying) * (1 - .8 * floorRecall));
+    vy *= exp(-dt * damping * (vy > 0 ? 15 : 5));
+    // A shallow film sticks to the floor once its horizontal flow has died out.
+    if (heightAboveFloor < .023 && drive.z > .8 && floorRecall < .05 && dot(v, v) < .0064 && vy < .10)
+    {
+        v = 0;
+        vy = min(vy, 0);
+    }
+
+    float height = p.pos.y + vy * dt;
+    float floor = floorY + .018;
+
+    // Advect bubbles with the drop. New air enters at fast exposed crests,
+    // wall strikes and landings, then dissipates even when the pool stops.
+    float landing = height < floor ? max(0, -vy) : 0;
+    float churn = smoothstep(1.6, 5.6, max(lift, landing));
+    float crest = exposed * smoothstep(.035, .16, heightAboveFloor)
+        * saturate(.22 * smoothstep(2, 8, length(v)) + .55 * smoothstep(.5, 3, abs(vy)));
+    foam[i] = max(churn, lerp(foam[i], crest, 1 - exp(-dt * (crest > foam[i] ? 7 : 2.8))));
+
+    if (height < floor)
+    {
+        height = floor;
+        vy = max(0, -vy * .055 * (1 - drive.z));
+    }
+    if (boundsMax.y > boundsMin.y && height > boundsMax.y)
+    {
+        height = boundsMax.y;
+        vy = min(0, -vy * .12);
+    }
+
+    p.pos = float3(bounded.x, height, bounded.y);
+    p.vel = float3(v.x, vy, v.y);
+    particles[i] = p;
+}
+
+// ---------------------------------------------------------------------------
+// World-space density volume and floor wetness
+// ---------------------------------------------------------------------------
+RWStructuredBuffer<uint2> volumeAccum;
+RWTexture3D<float2> liquidVolume;
+RWStructuredBuffer<uint> occupiedTiles;
+RWStructuredBuffer<uint4> floorSpill;
+groupshared uint activeTile;
+
+uint volumeIndex(int3 q)
+{
+    return (q.z * (uint)volumeGrid.y + q.y) * (uint)volumeGrid.x + q.x;
+}
+
+uint tileIndex(uint3 tile)
+{
+    uint3 size = uint3(volumeGrid.xyz) / 4;
+    return (tile.z * size.y + tile.y) * size.x + tile.x;
+}
+
+[numthreads(4, 4, 4)]
+void ClearVolume(uint3 id : SV_DispatchThreadID)
+{
+    if (all(id < volumeGrid.xyz))
+    {
+        volumeAccum[volumeIndex(id)] = 0;
+        if (id.y == 0)
+        {
+            uint k = id.z * (uint)volumeGrid.x + id.x;
+            uint4 previous = floorSpill[k];
+            // Accumulate dampness only where contact was reported on the floor.
+            float contact = smoothstep(32, 280, float(previous.z));
+            float wetness = saturate(previous.w / 65535.0 + filmDeltaTime * (contact * 1.8 - .17));
+            floorSpill[k] = uint4(0, 0, 0, uint(65535 * wetness));
+        }
+        if (all((id & 3) == 0)) occupiedTiles[tileIndex(id / 4)] = 0;
+    }
+}
+
+[numthreads(4, 4, 4)]
+void SmoothVolume(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    if (lane == 0)
+    {
+        activeTile = 0;
+        int3 last = int3(volumeGrid.xyz) / 4 - 1;
+        for (int z = -1; z <= 1; z++)
+        for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++)
+        {
+            int3 neighbor = int3(tile) + int3(x, y, z);
+            if (all(neighbor >= 0) && all(neighbor <= last))
+                activeTile |= occupiedTiles[tileIndex(uint3(neighbor))];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!activeTile)
+    {
+        liquidVolume[id] = 0;
+        return;
+    }
+    int3 q = int3(id), hi = int3(volumeGrid.xyz) - 1;
+    float2 sum = 0;
+    for (int z = -1; z <= 1; z++)
+    for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++)
+    {
+        uint2 a = volumeAccum[volumeIndex(clamp(q + int3(x, y, z), 0, hi))];
+        float w = (2 - abs(x)) * (2 - abs(y)) * (2 - abs(z)) / 64.0;
+        sum += float2(a) * w;
+    }
+    liquidVolume[id] = sum / 1024.0;
+}
+
+void depositFloor(float2 world, float weight, bool wetContact = false)
+{
+    float2 coord = (world - volumeOrigin.xz) * volumeOrigin.w - .5;
+    // A smooth round footprint keeps sub-voxel drops from taking the
+    // square shape of a bilinear texel as they slide across the deck.
+    int2 cell = int2(round(coord));
+    [unroll] for (int dz = -1; dz <= 1; dz++)
+    [unroll] for (int dx = -1; dx <= 1; dx++)
+    {
+        int2 q = cell + int2(dx, dz);
+        if (any(q < 0) || any(q >= int2(volumeGrid.xz))) continue;
+        float2 d = float2(q) - coord;
+        float w = saturate(1 - dot(d, d) / 2.25);
+        uint amount = uint(weight * .57 * w * w * w);
+        if (amount == 0) continue;
+        uint k = (uint)q.y * (uint)volumeGrid.x + (uint)q.x;
+        if (wetContact) InterlockedAdd(floorSpill[k].z, amount);
+        else InterlockedAdd(floorSpill[k].x, amount);
+    }
+}
+
+void depositMergeRipple(float3 ripple)
+{
+    float2 coord = (ripple.xy - volumeOrigin.xz) * volumeOrigin.w - .5;
+    int2 centre = int2(round(coord));
+    float age = .48 - ripple.z;
+    float radius = .035 + age * .84;
+    int extent = (int)ceil((radius + .075) * volumeOrigin.w) + 1;
+    for (int z = -extent; z <= extent; z++)
+    for (int x = -extent; x <= extent; x++)
+    {
+        int2 cell = centre + int2(x, z);
+        if (any(cell < 0) || any(cell >= int2(volumeGrid.xz))) continue;
+        float distance = length(float2(cell) - coord) / volumeOrigin.w;
+        float ring = (1 - smoothstep(.023, .075, abs(distance - radius))) * (ripple.z / .48);
+        if (ring > .005)
+        {
+            uint k = cell.y * (uint)volumeGrid.x + cell.x;
+            InterlockedAdd(floorSpill[k].y, uint(ring * 256));
+        }
+    }
+}
+
+void DepositVolume(Drop p, bool padTiles, float bubbles)
+{
+    float3 volumeCoord = (p.pos - volumeOrigin.xyz) * volumeOrigin.w - .5;
+    int3 cell3 = int3(floor(volumeCoord));
+    if (all(cell3 >= 0) && all(cell3 + 1 < int3(volumeGrid.xyz)))
+    {
+        // The volume filter reaches one cell past the deposited corners.
+        // Flag those neighbouring tiles so ray skipping never hides that water.
+        if (padTiles)
+        {
+            int3 lo = max(cell3 - 2, 0) / 4;
+            int3 hi = min(cell3 + 3, int3(volumeGrid.xyz) - 1) / 4;
+            for (int tz = lo.z; tz <= hi.z; tz++)
+            for (int ty = lo.y; ty <= hi.y; ty++)
+            for (int tx = lo.x; tx <= hi.x; tx++)
+                InterlockedOr(occupiedTiles[tileIndex(uint3(tx, ty, tz))], 1);
+        }
+        float3 f3 = frac(volumeCoord);
+        float agitation = max(bubbles, .42 * smoothstep(.36, 2.6, abs(p.vel.y)));
+        for (int dz = 0; dz < 2; dz++)
+        for (int dy = 0; dy < 2; dy++)
+        for (int dx = 0; dx < 2; dx++)
+        {
+            int3 corner = int3(dx, dy, dz);
+            float3 w = lerp(1 - f3, f3, float3(corner));
+            uint amount = uint(1024 * w.x * w.y * w.z);
+            uint i3 = volumeIndex(cell3 + corner);
+            if (amount == 0) continue;
+            InterlockedOr(occupiedTiles[tileIndex(uint3(cell3 + corner) / 4)], 1);
+            InterlockedAdd(volumeAccum[i3].x, amount);
+            InterlockedAdd(volumeAccum[i3].y, uint(amount * agitation));
+        }
+    }
+}
+
+// Deposit only reads simulation state. Bind these as SRVs to stay within
+// eight D3D11 UAV slots while writing the floor and volume.
+StructuredBuffer<uint> depositSpilled;
+StructuredBuffer<float3> depositRipples;
+
+[numthreads(128, 1, 1)]
+void DepositVolumeOnly(uint i : SV_DispatchThreadID)
+{
+    if (i >= activeParticles) return;
+    Drop p = particles[i];
+    DepositVolume(p, true, depositFoam[i]);
+
+    float floorY = boundsMin.y;
+    float above = p.pos.y - floorY;
+    float3 ripple = depositRipples[i];
+    if (ripple.z > 0) depositMergeRipple(ripple);
+
+    if (above <= .07)
+    {
+        int2 cell = int2(floor((p.pos.xz - volumeOrigin.xz) * volumeOrigin.w));
+        if (all(cell >= 0) && all(cell < int2(volumeGrid.xz)))
+        {
+            uint k = cell.y * (uint)volumeGrid.x + cell.x;
+            uint amount = uint(256 * (1 - smoothstep(.025, .07, above)));
+            InterlockedAdd(floorSpill[k].x, amount);
+            InterlockedAdd(floorSpill[k].z, amount);
+        }
+    }
+
+    if (above < .062 && i < (uint)body && depositSpilled[i] == 0)
+    {
+        float moving = smoothstep(1.1, 3.5, length(p.vel.xz));
+        if (moving > 0) depositFloor(p.pos.xz, 180 * moving, true);
+    }
+    if (above < .16 && (depositSpilled[i] != 0 || i >= (uint)body))
+    {
+        float weight = 1024 * (1 - smoothstep(.055, .16, above));
+        float speed = length(p.vel.xz);
+        float stream = recallStrength * smoothstep(.40, 1.9, speed);
+        depositFloor(p.pos.xz, weight * (1 - .70 * stream));
+        if (stream > .01)
+        {
+            // A short backward stretch keeps nearby drops connected while
+            // avoiding long streaks from fast spray.
+            float2 tail = p.vel.xz * min(.10, .20 / max(.01, speed));
+            [unroll] for (int tap = 1; tap <= 2; tap++)
+                depositFloor(p.pos.xz - tail * (tap * .25), weight * stream * .02 * (3 - tap));
+        }
+        if (above < .075 && speed < .85)
+        {
+            float contactMask = (1 - smoothstep(.035, .075, above)) * (1 - smoothstep(.25, .85, speed));
+            depositFloor(p.pos.xz, 512 * contactMask, true);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wall film and optional screen-space particle field
+// ---------------------------------------------------------------------------
+RWStructuredBuffer<uint> nearestDepth, optical, aeration;
+RWStructuredBuffer<float4> horizontal, waterField;
+float4 viewRight, viewUp, viewForward, eyeOrigin, viewport;
+RWStructuredBuffer<uint3> wallAccum;
+RWStructuredBuffer<float4> wallFilm;
+
+uint filmIndex(int2 q, uint side)
+{
+    return (side * (uint)filmGrid.y + (uint)q.y) * (uint)filmGrid.x + (uint)q.x;
+}
+
+[numthreads(8, 8, 1)]
+void ClearFilm(uint3 id : SV_DispatchThreadID)
+{
+    if (all(id.xy < filmGrid.xy)) wallAccum[filmIndex(id.xy, id.z)] = 0;
+}
+
+[numthreads(8, 8, 1)]
+void SmoothFilm(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= filmGrid.xy)) return;
+    int2 q = int2(id.xy), hi = int2(filmGrid.xy) - 1;
+    float3 sum = 0;
+    for (int y = -4; y <= 4; y++)
+    for (int x = -2; x <= 2; x++)
+    {
+        uint3 a = wallAccum[filmIndex(clamp(q + int2(x, y), 0, hi), id.z)];
+        float w = (3 - abs(x)) * (5 - abs(y)) / 225.0;
+        sum += float3(a.x, a.y, a.z) * w;
+    }
+    uint k = filmIndex(q, id.z);
+    float density = sum.x / 1024.0;
+    float wet = max(smoothstep(.20, 2.5, density), wallFilm[k].w * exp(-filmDeltaTime * .18));
+    wallFilm[k] = float4(density, sum.y / max(1, sum.x), sum.z / (4096.0 * max(1, sum.x)), wet);
+}
+
+uint pixel(int2 p)
+{
+    return p.y * (uint)viewport.x + p.x;
+}
+
+[numthreads(8, 8, 1)]
+void Clear(uint3 tid : SV_DispatchThreadID)
+{
+    if (any(tid.xy >= viewport.xy)) return;
+    uint k = pixel(tid.xy);
+    nearestDepth[k] = asuint(1000.0);
+    optical[k] = 0;
+    aeration[k] = 0;
+}
+
+[numthreads(128, 1, 1)]
+void Deposit(uint i : SV_DispatchThreadID)
+{
+    if (i >= activeParticles) return;
+    Drop p = particles[i];
+
+    float floorY = boundsMin.y;
+    float leftOffset = p.pos.x - boundsMin.x;
+    float rightOffset = boundsMax.x - p.pos.x;
+    bool rightWall = rightOffset < leftOffset;
+    float wallOffset = min(leftOffset, rightOffset);
+    float filmHeight = filmGrid.y / filmGrid.z;
+    if (wallOffset < .23 && p.pos.y > floorY + .025 && p.pos.y < floorY + filmHeight)
+    {
+        float2 uv = float2(p.pos.z - filmZMin, p.pos.y - floorY) * filmGrid.z;
+        int2 cell = int2(floor(uv));
+        float2 f = frac(uv);
+        // Include the lower sheet so the wall splash joins the pool at its foot.
+        float weight = 1024 * (1 - smoothstep(.12, .23, wallOffset)) * smoothstep(.025, .12, p.pos.y - floorY);
+        float agitation = max(depositFoam[i], smoothstep(.35, 2.3, abs(p.vel.y)));
+        int2 hi = int2(filmGrid.xy) - 1;
+        for (int dy = 0; dy < 2; dy++)
+        for (int dx = 0; dx < 2; dx++)
+        {
+            int2 q = cell + int2(dx, dy);
+            if (any(q < 0) || any(q > hi)) continue;
+            float2 w = lerp(1 - f, f, float2(dx, dy));
+            uint amount = uint(weight * w.x * w.y);
+            uint k = filmIndex(q, rightWall ? 1 : 0);
+            InterlockedAdd(wallAccum[k].x, amount);
+            InterlockedAdd(wallAccum[k].y, uint(amount * agitation));
+            InterlockedAdd(wallAccum[k].z, amount * uint(4096 * max(0, wallOffset)));
+        }
+    }
+
+    float3 r = p.pos - eyeOrigin.xyz;
+    float z = dot(r, viewForward.xyz);
+    if (z < .24) return;
+    float scale = viewport.z / z;
+    float2 centre = viewport.xy * .5 + scale * float2(dot(r, viewRight.xyz), -dot(r, viewUp.xyz));
+    float above = p.pos.y - floorY;
+    float airborne = smoothstep(.26, 1.05, above);
+    // Airborne particles stay small and round. Dense, overlapping splats
+    // form a sheet; a single particle cannot stamp a long refractive streak.
+    float sparse = saturate(-pressure[i] / SurfaceTension);
+    float radius = lerp(.067, .021, airborne);
+    radius *= lerp(1, .55, sparse);
+    radius *= lerp(.72, 1, smoothstep(.018, .08, above));
+    float contactDistance = min(min(p.pos.x - boundsMin.x, boundsMax.x - p.pos.x),
+        min(p.pos.z - boundsMin.z, boundsMax.z - p.pos.z));
+    contactDistance = max(0, contactDistance);
+    [unroll] for (int k = 0; k < 4; k++)
+        contactDistance = min(contactDistance, length(p.pos.xz - posts[k].xy) - posts[k].z);
+    float nearContact = 1 - smoothstep(.04, .36, contactDistance);
+    float verticalChurn = smoothstep(.65, 2.1, abs(p.vel.y));
+    float impactChurn = nearContact * smoothstep(.85, 3.1, length(p.vel.xz));
+    float churn = max(verticalChurn, impactChurn);
+    float extent = clamp(radius * scale, .8, 36);
+    int2 lo = max(0, int2(floor(centre - extent)));
+    int2 hi = min(int2(viewport.xy) - 1, int2(ceil(centre + extent)));
+    for (int y = lo.y; y <= hi.y; y++)
+    for (int x = lo.x; x <= hi.x; x++)
+    {
+        float2 d = (float2(x, y) + .5 - centre) / extent;
+        float w = 1 - dot(d, d);
+        if (w <= 0) continue;
+        uint k = pixel(int2(x, y));
+        InterlockedMin(nearestDepth[k], asuint(z - radius * sqrt(w)));
+        float weight = 1024 * w * w;
+        InterlockedAdd(optical[k], uint(weight));
+        if (churn > .01) InterlockedAdd(aeration[k], uint(weight * churn));
+    }
+}
+
+float3 readSplat(uint k, bool first)
+{
+    if (!first) return horizontal[k].xyz;
+    uint amount = optical[k];
+    if (amount == 0) return 0;
+    return float3(asfloat(nearestDepth[k]), amount / 1024.0, aeration[k] / 1024.0);
+}
+
+float4 filterDepth(int2 q, int2 axis, bool first)
+{
+    int2 hi = int2(viewport.xy) - 1;
+    float3 centre = readSplat(pixel(q), first);
+    float z = centre.x;
+    if (z == 0)
+    {
+        // Close small holes in a connected sheet before shading it. Taking
+        // the nearest front sample avoids connecting spray at different depths.
+        float3 left = readSplat(pixel(clamp(q - axis, 0, hi)), first);
+        float3 right = readSplat(pixel(clamp(q + axis, 0, hi)), first);
+        // Only bridge a gap when there is liquid on both sides.
+        if (left.x == 0 || right.x == 0 || abs(left.x - right.x) > .12) return 0;
+        z = min(left.x, right.x);
+    }
+    float span = clamp(.107 * viewport.z / z, 2, 15);
+    float depthSum = 0, depthWeight = 0, opticalWeight = 0;
+    float2 column = 0;
+    for (int j = -int(span); j <= int(span); j++)
+    {
+        float3 sampleData = readSplat(pixel(clamp(q + axis * j, 0, hi)), first);
+        float weight = exp(-2 * j * j / (span * span));
+        if (sampleData.x == 0)
+        {
+            opticalWeight += weight;
+            continue;
+        }
+        float diff = (sampleData.x - z) * 4.3;
+        weight *= exp(-diff * diff);
+        depthSum += sampleData.x * weight;
+        depthWeight += weight;
+        opticalWeight += weight;
+        column += sampleData.yz * weight;
+    }
+    return float4(depthSum / max(depthWeight, .0001), column / max(opticalWeight, .0001), 0);
+}
+
+[numthreads(8, 8, 1)]
+void SmoothX(uint3 id : SV_DispatchThreadID)
+{
+    if (all(id.xy < viewport.xy)) horizontal[pixel(id.xy)] = filterDepth(id.xy, int2(1, 0), true);
+}
+
+[numthreads(8, 8, 1)]
+void SmoothY(uint3 id : SV_DispatchThreadID)
+{
+    if (all(id.xy < viewport.xy)) waterField[pixel(id.xy)] = filterDepth(id.xy, int2(0, 1), false);
+}

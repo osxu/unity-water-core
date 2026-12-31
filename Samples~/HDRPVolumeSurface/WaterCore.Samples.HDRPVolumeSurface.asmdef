@@ -1,0 +1,16 @@
+{
+    "name": "WaterCore.Samples.HDRPVolumeSurface",
+    "rootNamespace": "WaterCore.Samples",
+    "references": [
+        "WaterCore.Runtime"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
